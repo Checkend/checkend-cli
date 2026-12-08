@@ -78,8 +78,12 @@ Events, funnels, changes:
   funnels rm <name or id>            (write token)
   funnel <name or id>                run a stored funnel
   funnel --step page:* --step event:Signup …              run steps without storing them
-  changes [--all]                    recorded changes and their measured result
-  changes add <text> [--metric m] [--at time]               (write token)
+  changes [--all]                    recorded changes with kind and measured result
+  changes add <text> [--kind k] [--at time] [--until time] [--metric m] [--ref r]
+                                     record a change (write token); kind: deploy,
+                                     experiment, content (default), campaign; --until (the
+                                     end) only for an experiment; --ref a commit sha,
+                                     version or URL; time: RFC 3339 or YYYY-MM-DD
 
 Data:
   export [--from day] [--to day] [--kind events|stats] [--format csv|parquet] [-o file]

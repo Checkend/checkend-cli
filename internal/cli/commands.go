@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1039,42 +1040,40 @@ func (a *App) cmdFunnel(ctx context.Context, args []string) error {
 
 // ---- changes ----
 
+// changeKinds are the kinds of a change the server takes.
+var changeKinds = []string{"deploy", "experiment", "content", "campaign"}
+
+// changeTime reads --at or --until: RFC 3339, or YYYY-MM-DD (local midnight).
+func changeTime(flag, v string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		return t, nil
+	}
+	if d, err := time.ParseInLocation("2006-01-02", v, time.Local); err == nil {
+		return d, nil
+	}
+	return time.Time{}, errUsage(fmt.Sprintf("bad %s %q: use RFC 3339 (2026-11-20T14:00:00Z) or YYYY-MM-DD", flag, v))
+}
+
 func (a *App) cmdChanges(ctx context.Context, args []string) error {
 	fs := a.flags("changes")
 	all := fs.Bool("all", false, "changes of all sites")
 	metric := fs.String("metric", "", "metric to watch (add): visitors, pageviews, bounce_rate, … or event:<name>")
 	at := fs.String("at", "", "when the change was made (add): RFC 3339 or YYYY-MM-DD; default now")
+	kind := fs.String("kind", "", "kind of the change (add): deploy, experiment, content (default) or campaign")
+	until := fs.String("until", "", "end of an experiment (add): RFC 3339 or YYYY-MM-DD")
+	ref := fs.String("ref", "", "a commit sha, version or URL (add)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 && (pos[0] == "add" || pos[0] == "record") {
-		if len(pos) < 2 {
-			return errUsage("usage: ce changes add <text> [--metric m] [--at time]")
-		}
-		site, err := a.siteArg(ctx)
-		if err != nil {
-			return err
-		}
-		ts := *at
-		if ts != "" {
-			if d, err := time.ParseInLocation("2006-01-02", ts, time.Local); err == nil {
-				ts = d.Format(time.RFC3339)
-			}
-		}
-		text := strings.Join(pos[1:], " ")
-		raw, err := a.client.Call(ctx, "record_change", map[string]any{"site": site, "text": text, "ts": ts, "metric": *metric}, nil)
-		if err != nil {
-			return err
-		}
-		if a.json {
-			return a.printJSON(raw)
-		}
-		fmt.Fprintf(a.Stdout, "%s: change recorded. Its result shows after 3 days: ce changes\n", site)
-		return nil
+		return a.changesAdd(ctx, pos[1:], *kind, *at, *until, *metric, *ref)
 	}
 	if len(pos) > 0 {
 		return errUsage(fmt.Sprintf("unknown changes command %q (add)", pos[0]))
+	}
+	if *kind != "" || *until != "" || *ref != "" {
+		return errUsage("--kind, --until and --ref are for: ce changes add <text>")
 	}
 	site := ""
 	if !*all {
@@ -1084,11 +1083,16 @@ func (a *App) cmdChanges(ctx context.Context, args []string) error {
 	}
 	var out struct {
 		Items []struct {
-			Domain string    `json:"domain"`
-			TS     time.Time `json:"ts"`
-			Text   string    `json:"text"`
-			Source string    `json:"source"`
-			Agent  *string   `json:"agent"`
+			Domain string     `json:"domain"`
+			TS     time.Time  `json:"ts"`
+			Text   string     `json:"text"`
+			Source string     `json:"source"`
+			Agent  *string    `json:"agent"`
+			Kind   string     `json:"kind"`
+			EndsAt *time.Time `json:"ends_at"`
+			User   *struct {
+				Name string `json:"name"`
+			} `json:"user"`
 			Result *struct {
 				Label   string `json:"label"`
 				Verdict string `json:"verdict"`
@@ -1106,7 +1110,7 @@ func (a *App) cmdChanges(ctx context.Context, args []string) error {
 		fmt.Fprintln(a.Stdout, "No changes recorded. Record one with: ce changes add \"New CTA on /pricing\"")
 		return nil
 	}
-	head := []string{"date", "change", "by", "result"}
+	head := []string{"date", "kind", "change", "by", "result"}
 	if *all {
 		head = append([]string{"site"}, head...)
 	}
@@ -1116,17 +1120,91 @@ func (a *App) cmdChanges(ctx context.Context, args []string) error {
 		if c.Agent != nil && *c.Agent != "" {
 			by = *c.Agent
 		}
+		if c.User != nil && c.User.Name != "" {
+			by = c.User.Name
+		}
+		date := c.TS.Local().Format("2006-01-02 15:04")
+		if c.EndsAt != nil {
+			date += " to " + c.EndsAt.Local().Format("2006-01-02")
+		}
 		res := "waiting (3 days)"
 		if c.Result != nil {
 			res = c.Result.Label
 		}
-		row := []string{c.TS.Local().Format("2006-01-02 15:04"), clip(c.Text, 60), by, res}
+		row := []string{date, orDash(c.Kind), clip(c.Text, 60), by, res}
 		if *all {
 			row = append([]string{c.Domain}, row...)
 		}
 		t.row(row...)
 	}
 	t.flush()
+	return nil
+}
+
+// changesAdd is `ce changes add <text>`: the MCP tool record_change. Only
+// the flags given are sent, so a server without kinds still takes a plain change.
+func (a *App) changesAdd(ctx context.Context, words []string, kind, at, until, metric, ref string) error {
+	if len(words) == 0 {
+		return errUsage("usage: ce changes add <text> [--kind k] [--at time] [--until time] [--metric m] [--ref r]")
+	}
+	args := map[string]any{"text": strings.Join(words, " ")}
+	if kind != "" {
+		if !slices.Contains(changeKinds, kind) {
+			return errUsage(fmt.Sprintf("bad kind %q: use deploy, experiment, content or campaign", kind))
+		}
+		args["kind"] = kind
+	}
+	start := a.Now()
+	if at != "" {
+		t, err := changeTime("--at", at)
+		if err != nil {
+			return err
+		}
+		start = t
+		args["ts"] = t.Format(time.RFC3339)
+	}
+	if until != "" {
+		if kind != "experiment" {
+			return errUsage("--until needs --kind experiment (only an experiment has an end)")
+		}
+		t, err := changeTime("--until", until)
+		if err != nil {
+			return err
+		}
+		if !t.After(start) {
+			return errUsage("--until must be after --at (or after now, without --at)")
+		}
+		args["ends_at"] = t.Format(time.RFC3339)
+	}
+	if metric != "" {
+		args["metric"] = metric
+	}
+	if ref != "" {
+		args["ref"] = ref
+	}
+	site, err := a.siteArg(ctx)
+	if err != nil {
+		return err
+	}
+	args["site"] = site
+	var out struct {
+		Kind string `json:"kind"`
+	}
+	raw, err := a.client.Call(ctx, "record_change", args, &out)
+	if err != nil {
+		if strings.Contains(err.Error(), "can only read") || strings.Contains(err.Error(), "write scope") {
+			return ErrReadOnly
+		}
+		return err
+	}
+	if a.json {
+		return a.printJSON(raw)
+	}
+	k := out.Kind
+	if k == "" {
+		k = "change"
+	}
+	fmt.Fprintf(a.Stdout, "%s: %s recorded. Its result shows after 3 days: ce changes\n", site, k)
 	return nil
 }
 

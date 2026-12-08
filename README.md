@@ -70,7 +70,8 @@ or `CHECKEND_SITE`), else the only site of the organization.
 | `ce hide <name>` | hide an event from all stats |
 | `ce funnels` / `ce funnels add <name> --step … ` / `ce funnels rm <name>` | the stored funnels of the dashboard |
 | `ce funnel <name>` / `ce funnel --step page:* --step event:Signup` | run a stored funnel, or steps without storing them |
-| `ce changes [--all]` / `ce changes add <text> [--metric m] [--at day]` | recorded changes and their measured result |
+| `ce changes [--all]` | recorded changes with their kind (an experiment with its end), who recorded them and the measured result |
+| `ce changes add <text> [--kind k] [--at t] [--until t] [--metric m] [--ref r]` | record a change: `deploy`, `experiment`, `content` (default) or `campaign`; `--until` (an experiment's end) needs `--kind experiment`; `--ref` is a commit sha, version or URL. Times: RFC 3339 or `YYYY-MM-DD` |
 | `ce export [--kind events\|stats] [--format csv\|parquet] [--from] [--to] [-o file]` | download raw events or daily stats (default: the last 30 days, CSV); `-o -` writes to stdout |
 | `ce whoami`, `ce version`, `ce help` | |
 
@@ -91,8 +92,28 @@ ce chart -m event:Signup -p 90d -i week
 ce query -m visitors,pageviews -d source,country -p 30d -n 50
 ce funnel --step page:* --step "event:Tool Start" --step event:Signup
 ce changes add "New pricing page" --metric event:Upgrade
+ce changes add "Pricing test" -s stepsies.com --kind experiment --at 2026-12-01 --until 2026-12-15
 ce export --kind events --from 2026-10-01 --to 2026-10-31 --format parquet
 ce stats --json | jq .rows[0].visitors
+```
+
+### Record deploys from GitHub Actions
+
+Add a token with the write scope as the repository secret `CHECKEND_TOKEN`, then add a step after the
+deploy. It installs `ce` from the latest release:
+
+```yaml
+- name: Record the deploy in Checkend
+  env:
+    CHECKEND_URL: https://app.checkend.com
+    CHECKEND_TOKEN: ${{ secrets.CHECKEND_TOKEN }}
+    SITE: example.com
+  run: |
+    V=$(curl -sSfLI -o /dev/null -w '%{url_effective}' https://github.com/Checkend/checkend-cli/releases/latest)
+    V=${V##*/v}
+    curl -sSfL "https://github.com/Checkend/checkend-cli/releases/download/v$V/ce_${V}_linux_amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP" ce
+    export PATH="$RUNNER_TEMP:$PATH"
+    ce changes add "Deploy ${GITHUB_SHA::7}" -s $SITE --kind deploy --ref $GITHUB_SHA
 ```
 
 Exit codes: 0 done, 1 error (the server's message is printed), 2 wrong usage.

@@ -87,8 +87,22 @@ func newStub(t *testing.T, noKPIs ...bool) *stub {
 		return map[string]any{"id": 1, "from": in["from"], "to": in["to"], "hidden": in["hidden"]}
 	})
 	tool("list_changes", func(map[string]any) any {
-		return map[string]any{"items": []map[string]any{{"id": 1, "site_id": 1, "domain": "stepsies.com", "ts": "2026-11-20T14:00:00Z", "text": "New CTA",
-			"source": "agent", "agent": "Claude Code", "result": map[string]any{"label": "Signup +42%", "verdict": "up"}}}}
+		return map[string]any{"items": []map[string]any{
+			{"id": 43, "site_id": 1, "domain": "stepsies.com", "ts": "2026-11-24T10:00:00Z", "text": "Deploy abc1234", "source": "api", "agent": nil,
+				"kind": "deploy", "ends_at": nil, "ref": "abc1234def567", "user": nil, "result": nil},
+			{"id": 41, "site_id": 1, "domain": "stepsies.com", "ts": "2026-11-10T09:00:00Z", "text": "Pricing test", "source": "ui", "agent": nil,
+				"kind": "experiment", "ends_at": "2026-11-20T09:00:00Z", "ref": nil, "user": map[string]any{"id": 7, "name": "Simon"},
+				"result": map[string]any{"label": "Signup +42%", "verdict": "up"}},
+			{"id": 1, "site_id": 1, "domain": "stepsies.com", "ts": "2026-11-01T14:00:00Z", "text": "New CTA",
+				"source": "agent", "agent": "Claude Code", "result": map[string]any{"label": "Visitors +3%", "verdict": "flat"}}}}
+	})
+	tool("record_change", func(in map[string]any) any {
+		kind, _ := in["kind"].(string)
+		if kind == "" {
+			kind = "content"
+		}
+		return map[string]any{"id": 42, "site_id": 1, "domain": in["site"], "ts": "2026-11-25T12:00:00Z", "text": in["text"],
+			"source": "agent", "agent": "QA", "kind": kind, "ends_at": in["ends_at"], "ref": in["ref"], "user": nil}
 	})
 	h := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return s },
 		&sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true, DisableLocalhostProtection: true})
@@ -451,5 +465,149 @@ func TestFormat(t *testing.T) {
 	}
 	if got := shellQuote("Article Viewed"); got != "'Article Viewed'" {
 		t.Error(got)
+	}
+}
+
+func TestChangesAdd(t *testing.T) {
+	st := newStub(t)
+	dir := login(t, st)
+	out, errs, code := run(t, dir, nil, "changes", "add", "Deploy abc1234", "-s", "stepsies.com", "--kind", "deploy", "--ref", "abc1234def5678", "--at", "2026-11-25T08:00:00Z", "--metric", "event:Signup")
+	if code != 0 {
+		t.Fatalf("code %d, stderr %q", code, errs)
+	}
+	b := st.last("record_change")
+	if b["site"] != "stepsies.com" || b["text"] != "Deploy abc1234" || b["kind"] != "deploy" || b["ref"] != "abc1234def5678" ||
+		b["ts"] != "2026-11-25T08:00:00Z" || b["metric"] != "event:Signup" {
+		t.Errorf("args %v", b)
+	}
+	if _, ok := b["ends_at"]; ok {
+		t.Errorf("ends_at sent without --until: %v", b)
+	}
+	if strings.TrimSpace(out) != "stepsies.com: deploy recorded. Its result shows after 3 days: ce changes" {
+		t.Errorf("out %q", out)
+	}
+}
+
+func TestChangesAddMinimalAndJSON(t *testing.T) {
+	st := newStub(t)
+	dir := login(t, st)
+	// The only site of the login; the text may be several words.
+	out, errs, code := run(t, dir, nil, "changes", "add", "New", "hero", "--json")
+	if code != 0 {
+		t.Fatal(errs)
+	}
+	b := st.last("record_change")
+	for _, k := range []string{"kind", "ts", "ends_at", "metric", "ref"} {
+		if _, ok := b[k]; ok {
+			t.Errorf("%s sent without its flag: %v", k, b)
+		}
+	}
+	if b["text"] != "New hero" || b["site"] != "stepsies.com" {
+		t.Errorf("args %v", b)
+	}
+	var v map[string]any
+	if err := json.Unmarshal([]byte(out), &v); err != nil || v["id"] != 42.0 || v["kind"] != "content" {
+		t.Errorf("json out %q %v", out, err)
+	}
+}
+
+func TestChangesAddExperimentDays(t *testing.T) {
+	st := newStub(t)
+	dir := login(t, st)
+	out, errs, code := run(t, dir, nil, "changes", "add", "Pricing test", "--kind", "experiment", "--at", "2026-11-20", "--until", "2026-12-04")
+	if code != 0 {
+		t.Fatal(errs)
+	}
+	b := st.last("record_change")
+	ts, _ := time.Parse(time.RFC3339, b["ts"].(string))
+	end, _ := time.Parse(time.RFC3339, b["ends_at"].(string))
+	want := time.Date(2026, 11, 20, 0, 0, 0, 0, time.Local)
+	if !ts.Equal(want) || !end.Equal(want.AddDate(0, 0, 14)) {
+		t.Errorf("ts %v ends_at %v", b["ts"], b["ends_at"])
+	}
+	if !strings.Contains(out, "experiment recorded") {
+		t.Errorf("out %q", out)
+	}
+	// Without --at, --until is after now (2026-11-25 12:00 UTC in the tests).
+	if _, errs, code := run(t, dir, nil, "changes", "add", "x", "--kind", "experiment", "--until", "2026-12-31T00:00:00Z"); code != 0 {
+		t.Errorf("until after now: %d %q", code, errs)
+	}
+}
+
+func TestChangesAddValidation(t *testing.T) {
+	st := newStub(t)
+	dir := login(t, st)
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"changes", "add"}, "usage: ce changes add <text>"},
+		{[]string{"changes", "add", "x", "--kind", "release"}, "bad kind \"release\": use deploy, experiment, content or campaign"},
+		{[]string{"changes", "add", "x", "--until", "2026-12-01"}, "--until needs --kind experiment"},
+		{[]string{"changes", "add", "x", "--kind", "deploy", "--until", "2026-12-01"}, "--until needs --kind experiment"},
+		{[]string{"changes", "add", "x", "--at", "yesterday"}, "bad --at \"yesterday\": use RFC 3339"},
+		{[]string{"changes", "add", "x", "--kind", "experiment", "--until", "soon"}, "bad --until \"soon\": use RFC 3339"},
+		{[]string{"changes", "add", "x", "--kind", "experiment", "--at", "2026-12-01", "--until", "2026-11-01"}, "--until must be after --at"},
+		{[]string{"changes", "add", "x", "--kind", "experiment", "--until", "2026-11-01"}, "--until must be after --at (or after now"},
+		{[]string{"changes", "nope"}, "unknown changes command \"nope\" (add)"},
+		{[]string{"changes", "--kind", "deploy"}, "--kind, --until and --ref are for: ce changes add"},
+	}
+	for _, c := range cases {
+		_, errs, code := run(t, dir, nil, c.args...)
+		if code != 2 || !strings.Contains(errs, c.want) {
+			t.Errorf("%v: code %d, stderr %q, want %q", c.args, code, errs, c.want)
+		}
+	}
+	if b := st.last("record_change"); b != nil {
+		t.Errorf("a bad change was sent: %v", b)
+	}
+}
+
+func TestChangesAddErrors(t *testing.T) {
+	st := newStub(t)
+	dir := login(t, st)
+	cases := []struct{ msg, want string }{
+		{"this token can only read; create a token with the write scope in Settings › Agent", "this token can only read: create a token with the write scope in Settings › Agent"},
+		{"unknown site nope.com", "unknown site nope.com"},
+		{"ends_at must be after ts", "ends_at must be after ts"},
+	}
+	for _, c := range cases {
+		st.fail["record_change"] = c.msg
+		_, errs, code := run(t, dir, nil, "changes", "add", "x", "-s", "nope.com")
+		if code != 1 || !strings.Contains(errs, c.want) {
+			t.Errorf("%q: code %d, stderr %q, want %q", c.msg, code, errs, c.want)
+		}
+	}
+}
+
+func TestChangesList(t *testing.T) {
+	st := newStub(t)
+	dir := login(t, st)
+	out, errs, code := run(t, dir, nil, "changes", "-s", "stepsies.com")
+	if code != 0 {
+		t.Fatal(errs)
+	}
+	if st.last("list_changes")["site"] != "stepsies.com" {
+		t.Errorf("args %v", st.last("list_changes"))
+	}
+	for _, want := range []string{"DATE", "KIND", "CHANGE", "BY", "RESULT", "deploy", "Deploy abc1234", "experiment", "Pricing test",
+		"to 2026-11-20", "Simon", "Signup +42%", "waiting (3 days)", "New CTA", "Claude Code"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("list lacks %q:\n%s", want, out)
+		}
+	}
+	// Newest first, as the server sends them.
+	if strings.Index(out, "Deploy abc1234") > strings.Index(out, "Pricing test") {
+		t.Errorf("order:\n%s", out)
+	}
+	// An older server sends no kind: a dash.
+	for _, l := range strings.Split(out, "\n") {
+		if f := strings.Fields(l); strings.Contains(l, "New CTA") && (len(f) < 3 || f[2] != "-") {
+			t.Errorf("no kind dash: %q", l)
+		}
+	}
+	out, _, code = run(t, dir, nil, "changes", "--json")
+	if code != 0 || !strings.Contains(out, `"kind": "deploy"`) {
+		t.Errorf("json: %d %q", code, out)
 	}
 }

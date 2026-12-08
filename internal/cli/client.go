@@ -35,6 +35,9 @@ var ErrUnauthorized = errors.New("the server refused the token (check it in Sett
 // ErrLocked means the org of the token is locked (cloud billing).
 var ErrLocked = errors.New("the organization is locked: open Checkend in the browser to see why")
 
+// ErrReadOnly means the token lacks the write scope.
+var ErrReadOnly = errors.New("this token can only read: create a token with the write scope in Settings › Agent")
+
 // authTransport adds the token and remembers the last error status, so a
 // failed MCP connect can say why.
 type authTransport struct {
